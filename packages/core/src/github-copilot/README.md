@@ -10,13 +10,21 @@ connections and server-side continuation checkpoints are not reused.
 
 The model catalog recognizes both `/responses` and `ws:/responses`. Responses
 models use the bundled Copilot SDK bridge, including when catalog discovery is
-unavailable. A rejected upgrade, interrupted stream or provider error fails the
-request. It never automatically retries inference over HTTPS.
+unavailable. If a WebSocket connection fails before `response.create` is sent,
+the same streaming POST is sent to `/responses` over HTTPS. The fallback keeps
+the request body, authentication, headers, hooks and timeout signal. The cached
+SDK remembers the rejected URL, so later calls and HTTP retries use HTTPS
+directly until the SDK configuration or credentials change, or OpenCode restarts.
+It never switches a Responses request to Chat Completions.
+
+An interrupted stream, ambiguous send or provider error after the connection
+opens still fails the request; it cannot trigger an automatic HTTP resubmission.
+Cancellation and expired deadlines do not trigger fallback either.
 
 HTTPS-only models, including current Claude Anthropic Messages routes and Chat
 Completions models, continue to use HTTPS. The catalog also selects HTTPS for
 Responses models that do not advertise WebSocket support. This choice happens
-before inference; a failed WebSocket request never falls back to HTTPS. OAuth,
+before inference. OAuth,
 account checks, model discovery and the HTTPS-only utility title endpoint also
 continue to use HTTPS.
 
@@ -36,7 +44,7 @@ Remove that override or set it to `"websocket"` to restore WebSockets. The older
 explicit `websocket: false` model setting also opts into HTTP for SDK models.
 A custom `fetch` implementation is supported for HTTPS routes. Responses models
 using WebSockets require an explicit HTTP override before using custom fetch; it
-cannot silently replace a failed WebSocket connection.
+cannot be used as a WebSocket implementation.
 
 Per-provider `tls` client certificates also require an explicit `transport: "http"`
 for Responses models. The WebSocket bridge reports an unsupported configuration
@@ -52,7 +60,8 @@ provided only in the final completion snapshot.
 
 Local servers and fixture credentials cover authentication, tools, finish
 reasons, large completion events, cancellation, proxy routing, reasoning replay,
-and rejected upgrades with zero HTTP inference requests. From `packages/core`:
+rejected upgrades with HTTP streaming fallback, cached transport selection, and
+post-send failures without HTTP resubmission. From `packages/core`:
 
 ```bash
 bun run test test/github-copilot test/aisdk.test.ts \
@@ -67,8 +76,9 @@ For live acceptance, use an account entitled to the intended model:
    to exercise replay of assistant output, tool results and reasoning.
 4. Confirm a WebSocket upgrade and `response.create` frames in network diagnostics.
    SSE framing inside the SDK is an implementation detail, not an HTTPS request.
-5. A blocked upgrade must produce a visible error. HTTPS-only models should
-   continue working through their advertised HTTPS API.
+5. A blocked upgrade must continue with an HTTPS streaming POST to `/responses`.
+   Further calls should skip the upgrade. HTTPS-only models should continue
+   working through their advertised HTTPS API.
 
 Local protocol tests do not require a Copilot subscription. Authenticated live
 inference is a separate acceptance step. WebSockets do not increase model context

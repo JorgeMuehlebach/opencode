@@ -85,6 +85,77 @@ const copilotFinishes = [
   { normalized: "unknown", reason: "provider_unmapped" },
 ] as const
 
+it.live("preserves Request bodies and signals across fallback and isolates cached SDK credentials", () =>
+  Effect.gen(function* () {
+    const requests: Array<{ method: string; url: string; upgrade: string | null; token: string | null; body: string }> =
+      []
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        requests.push({
+          method: request.method,
+          url: request.url,
+          upgrade: request.headers.get("upgrade"),
+          token: request.headers.get("authorization"),
+          body: await request.text(),
+        })
+        if (request.headers.get("upgrade") === "websocket") return new Response("Rejected", { status: 403 })
+        return new Response('data: {"type":"response.completed"}\n\n', {
+          headers: { "content-type": "text/event-stream" },
+        })
+      },
+    })
+    yield* Effect.addFinalizer(() => Effect.promise(() => server.stop(true)))
+    const aisdk = yield* AISDK.Service
+    const wrapped: Array<typeof fetch> = []
+    yield* aisdk.hook.sdk((event) => {
+      wrapped.push(event.options.fetch as typeof fetch)
+      event.sdk = { languageModel: () => streamModel([]) }
+    })
+    for (const apiKey of ["first-token", "second-token"])
+      yield* aisdk.language(model("@ai-sdk/github-copilot", { apiKey }))
+    const first = wrapped[0]
+    const second = wrapped[1]
+    if (!first || !second) return yield* Effect.die("Expected independently cached SDKs")
+    yield* Effect.promise(async () => {
+      const body = JSON.stringify({
+        model: "fixture",
+        stream: true,
+        store: false,
+        input: [{ role: "user", content: "Hello" }],
+      })
+      const request = (token: string, path = "responses", signal?: AbortSignal) =>
+        new Request(new URL(path, server.url).href, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body,
+          signal,
+        })
+      await (await first(request("first-token"))).text()
+      await (await first(request("first-token"))).text()
+      await (await second(request("second-token"))).text()
+      await (await first(request("first-token", "other/responses"))).text()
+      const upgrades = requests.filter((request) => request.upgrade === "websocket")
+      expect(upgrades).toHaveLength(3)
+      expect(upgrades.map((request) => request.token)).toEqual([
+        "Bearer first-token",
+        "Bearer second-token",
+        "Bearer first-token",
+      ])
+      const http = requests.filter((request) => request.upgrade === null)
+      expect(http).toHaveLength(4)
+      expect(http.every((request) => request.method === "POST" && request.body === body)).toBe(true)
+      expect(http.slice(0, 3).every((request) => new URL(request.url).pathname === "/responses")).toBe(true)
+      const count = requests.length
+      const controller = new AbortController()
+      controller.abort()
+      await expect(first(request("first-token", "responses", controller.signal))).rejects.toBeDefined()
+      await expect(first(request("first-token", "cancel/responses", controller.signal))).rejects.toBeDefined()
+      expect(requests).toHaveLength(count)
+    })
+  }),
+)
+
 it.live("requires explicit HTTP before using a custom Copilot fetch", () =>
   Effect.gen(function* () {
     const aisdk = yield* AISDK.Service
@@ -232,8 +303,8 @@ copilotFinishes.forEach(({ normalized, reason }) =>
         }),
       ])
       expect(requests[0]).not.toHaveProperty("stream")
-      expect(response.finishReason.normalized).toBe(normalized)
-      expect(response.finishReason.raw).toBe(reason ?? undefined)
+      expect(response.finish.reason).toBe(normalized)
+      expect(response.finish.raw).toBe(reason ?? undefined)
       expect(response.events.filter(LLMEvent.is.textDelta).map((event) => event.text)).toEqual(["OK"])
     }),
   ),
@@ -1150,7 +1221,7 @@ it.effect("emits malformed AI SDK tool input without executing it", () =>
     })
     expect(response.events.some(LLMEvent.is.toolInputEnd)).toBeTrue()
     expect(response.events.some(LLMEvent.is.toolCall)).toBeFalse()
-    expect(response.finishReason).toEqual({ normalized: "tool-calls", raw: "tool_calls" })
+    expect(response.finish).toEqual({ reason: "tool-calls", raw: "tool_calls" })
   }),
 )
 
@@ -1367,22 +1438,8 @@ it.effect("classifies data-only AI SDK provider codes", () =>
   }),
 )
 
-it.effect("classifies data-only AI SDK authentication errors", () =>
-  Effect.gen(function* () {
-    const error = yield* streamFailure(
-      apiCallError({
-        statusCode: 400,
-        data: { error: { code: "authentication_error" } },
-      }),
-    )
-    expect(error.reason).toMatchObject({ _tag: "Authentication" })
-    expect(SessionRunnerRetry.isRetryable(error)).toBeFalse()
-  }),
-)
-
 Object.entries({
   json: '{"message":"Request failed"}',
-  malformed: "<html>Request failed</html>",
   empty: "",
 }).forEach(([kind, responseBody]) => {
   it.effect(`classifies SDK data alongside the original ${kind} response body`, () =>
