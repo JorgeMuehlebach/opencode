@@ -243,6 +243,19 @@ const resolveCatalogModel = Effect.fn("ModelResolver.resolveCatalogModel")(funct
       ) ?? {},
     )
     return yield* loadAISDK({ ...resolved, settings }).pipe(
+      Effect.map((runtime) =>
+        !resolved.compatibility && !model.capabilities.freeform
+          ? runtime
+          : LanguageModel.update(runtime, {
+              capabilities: {
+                ...capabilities(runtime.capabilities, resolved.compatibility ?? {}),
+                tools: { ...runtime.capabilities?.tools, freeform: model.capabilities.freeform ?? [] },
+              },
+              compatibility: resolved.compatibility
+                ? Object.assign({}, runtime.compatibility, Struct.omit(resolved.compatibility, CAPABILITY_KEYS))
+                : runtime.compatibility,
+            }),
+      ),
       Effect.mapError((error) => initialization(resolved, "init", error.cause)),
     )
   }

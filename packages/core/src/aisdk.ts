@@ -136,13 +136,15 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Fetch) {
   }
 
   const customFetch = settings.fetch
-  // Responses stays on WebSockets unless HTTP was explicitly selected.
+  // Responses prefers WebSockets unless HTTP was explicitly selected.
   const copilotWebSocket =
     pkg === "@ai-sdk/github-copilot" && settings.transport !== "http" && settings.websocket !== false
+  // Scoped to the cached SDK (including credentials), so rejected upgrades aren't retried on later calls.
+  const copilotHttp = new Set<string>()
   const timeouts = Provider.timeouts(settings, model.family)
   const tls = Provider.tls(settings)
   options.fetch = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    // Chat-only models use HTTPS; a failed Responses upgrade never changes this choice.
+    // Chat-only models keep their HTTPS route.
     const websocket =
       copilotWebSocket && /\/responses\/?$/.test(new URL(input instanceof Request ? input.url : String(input)).pathname)
     if (websocket && (isFetch(customFetch) || tls))
@@ -165,7 +167,7 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Fetch) {
     const chunks = new AbortController()
     opts.signal = AbortSignal.any(
       [
-        opts.signal,
+        opts.signal ?? (input instanceof Request ? input.signal : undefined),
         headers.signal,
         chunks.signal,
         timeouts.timeout ? AbortSignal.timeout(timeouts.timeout) : undefined,
@@ -184,13 +186,31 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Fetch) {
     if (tls && https && !certified) throw new Error("Client certificates aren't supported on this runtime")
     // A followed redirect keeps the TLS options, so it would present the client certificate to another host.
     if (certified) Object.assign(opts, certified.init, { redirect: "error" })
+    const http = certified ? certified.fetch : isFetch(customFetch) ? customFetch : outbound
     const send: Fetch = websocket
-      ? CopilotWebSocket.request
-      : certified
-        ? certified.fetch
-        : isFetch(customFetch)
-          ? customFetch
-          : outbound
+      ? async (input, init) => {
+          const url = input instanceof Request ? input.url : String(input)
+          if (copilotHttp.has(url)) return http(input, init)
+          try {
+            // The bridge constructs a Request; retain the original body for a rejected upgrade's HTTP attempt.
+            return await CopilotWebSocket.request(input instanceof Request ? (input.clone() as Request) : input, init)
+          } catch (error) {
+            if (
+              init?.signal?.aborted ||
+              !(error instanceof AIError) ||
+              error.reason._tag !== "Transport" ||
+              error.reason.transport !== "websocket" ||
+              error.reason.operation !== "request" ||
+              error.reason.phase !== "connect" ||
+              error.reason.delivery !== "not-sent"
+            )
+              throw error
+            // No response.create was sent. Replay the same /responses POST as HTTP/SSE, below the hooks.
+            copilotHttp.add(url)
+            return http(input, init)
+          }
+        }
+      : http
     const middleware = httpMiddleware.getStore()
     const res = await (
       middleware

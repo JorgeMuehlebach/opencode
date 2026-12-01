@@ -56,7 +56,7 @@ case "$url" in
         ;;
     *.tgz)
         [[ "\${TEST_FAILURE:-}" != archive-download ]] || exit 22
-        cp "$CLI_TEST_ROOT/archive.tgz" "$output"
+        if [[ -n "$output" ]]; then cp "$CLI_TEST_ROOT/archive.tgz" "$output"; else cat "$CLI_TEST_ROOT/archive.tgz"; fi
         ;;
     https://opencode.ai/update/api/latest/cli/npm) echo '{"version":"2.1.4-fork.1","package":"@opencode/cli"}' ;;
     https://registry.npmjs.org/*) printf 200 ;;
