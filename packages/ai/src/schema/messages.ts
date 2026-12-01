@@ -15,7 +15,7 @@ import {
 import { ProviderID } from "./ids.js"
 import { Media } from "../media.js"
 import { Json } from "../utils/json.js"
-import type { ToolChangesInput } from "../tool.js"
+import { toEntry, type ToolChangesInput } from "../tool.js"
 
 export const MessageRole = Schema.Literals(["system", "user", "assistant", "tool"])
 export type MessageRole = Schema.Schema.Type<typeof MessageRole>
@@ -388,13 +388,14 @@ export const Message = withStatics(messageSchema, {
 })
 
 const toolChanges = (input: ToolChangesInput): ToolChanges => ({
-  add: (input.add ?? []).map((item) => ("_definition" in item ? item._definition : ToolEntry.make(item))),
+  add: (input.add ?? []).map(toEntry),
   remove: (input.remove ?? []).map((item) => (typeof item === "string" ? item : item.name)),
 })
 
 /**
- * Raw-text wire encoding for a tool with exactly one required string parameter. Models that accept the format
- * write that parameter's value directly instead of JSON arguments; calls still decode to the normal object input.
+ * Raw-text wire encoding for a tool with exactly one required string parameter, or the one its `field` names among
+ * others. Models that accept the format write that parameter's value directly instead of JSON arguments, after a
+ * first line holding the others; calls still decode to the normal object input.
  */
 export const Freeform = Tool.Freeform
 export type Freeform = Tool.Freeform
@@ -426,12 +427,15 @@ export namespace ToolDefinition {
   /** Normalize tool definition input into the canonical `ToolDefinition` class. */
   export const make = (input: Input) => (input instanceof ToolDefinition ? input : new ToolDefinition(input))
 
-  /** The parameter a freeform call fills: the input schema's only property, when it is a required string. */
-  export const freeformField = (schema: JsonSchema) => {
+  /**
+   * The parameter a freeform call fills, when it is a required string: the one the format's `field` names, otherwise
+   * the input schema's only property.
+   */
+  export const freeformField = (schema: JsonSchema, freeform?: Freeform) => {
     const properties = Object.entries(Schema.is(JsonSchema)(schema.properties) ? schema.properties : {})
-    if (properties.length !== 1) return undefined
-    const [name, property] = properties[0]
-    if (!Schema.is(JsonSchema)(property) || property.type !== "string") return undefined
+    if (freeform?.field === undefined && properties.length !== 1) return undefined
+    const [name, property] = properties.find(([name]) => (freeform?.field ?? name) === name) ?? []
+    if (name === undefined || !Schema.is(JsonSchema)(property) || property.type !== "string") return undefined
     return Array.isArray(schema.required) && schema.required.includes(name) ? name : undefined
   }
 }
@@ -512,14 +516,13 @@ export namespace ToolChoice {
 export interface LLMRequest<Model extends LanguageModel = LanguageModel>
   extends BaseRequest<Model, LanguageModelProviderOptions<Model>>,
     GenerationOptionsFields {
-  readonly id?: string
   readonly system: ReadonlyArray<SystemPart>
   readonly messages: ReadonlyArray<Message>
   readonly tools: ReadonlyArray<ToolEntry>
   readonly toolChoice?: ToolChoice
   readonly cache?: CachePolicy
   /** Stable cache affinity for protocols that support provider-managed prompt caching. */
-  readonly promptCacheKey?: string
+  readonly affinity?: string
   /** Emit a `raw` event with each provider frame before the events parsed from it. */
   readonly includeRaw?: boolean
 }

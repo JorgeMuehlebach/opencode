@@ -195,6 +195,7 @@ function build(id: Model.ID, remote: UsableModel, baseURL: string, previous?: Mo
     }),
     headers: previous?.headers,
     body: previous?.body,
+    compatibility: previous?.compatibility,
     capabilities: {
       tools: remote.capabilities.supports.tool_calls,
       input,

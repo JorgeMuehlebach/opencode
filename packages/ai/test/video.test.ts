@@ -36,8 +36,7 @@ describe("ai.video.start / xAI", () => {
           resolution: "720p",
           sound: false,
           providerOptions: { future_option: true },
-          headers: { "x-request": "yes" },
-          http: { query: { trace: "1" } },
+          http: { headers: { "x-request": "yes" }, query: { trace: "1" } },
         })
         .pipe(
           Effect.provide(
@@ -386,7 +385,9 @@ describe("ai.video / transient read failures", () => {
             ),
           ),
         ),
+        { startImmediately: true },
       )
+      yield* TestClock.withLive(Effect.sleep("1 millis"))
       yield* TestClock.adjust("9 seconds")
       expect(calls).toHaveLength(1)
       yield* TestClock.adjust("1 second")
