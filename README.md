@@ -43,6 +43,14 @@
 
 ---
 
+### macOS releases for this fork
+
+We cross-compile the macOS CLI on CachyOS and publish it manually to [this fork’s releases](https://github.com/JorgeMuehlebach/opencode/releases). The installation commands below are for upstream OpenCode.
+
+**Desktop releases are paused.** The current macOS app build and packaging scripts require macOS tools that aren’t available on our Linux build host. This affects new desktop releases, not the CLI.
+
+- [ ] Adapt the desktop build, signing and packaging scripts to produce the macOS app and installer on Linux. Verify the app launches and updates on macOS before resuming desktop releases.
+
 ### Installation
 
 ```bash
