@@ -32,7 +32,10 @@ async function fixture(root: string, target = "darwin-arm64") {
     path.join(root, "tools", "uname"),
     '#!/usr/bin/env bash\nif [[ "$1" == "-s" ]]; then echo "${TEST_OS:-Darwin}"; else echo "${TEST_ARCH:-arm64}"; fi\n',
   )
-  await Bun.write(path.join(root, "tools", "sysctl"), '#!/usr/bin/env bash\necho "${TEST_SYSCTL:-0}"\n')
+  await Bun.write(
+    path.join(root, "tools", "sysctl"),
+    '#!/usr/bin/env bash\nif [[ "${2:-$1}" == "hw.optional.avx1_0" ]]; then echo "${TEST_AVX1:-1}"; else echo "${TEST_SYSCTL:-0}"; fi\n',
+  )
   await Bun.write(path.join(root, "tools", "ldd"), '#!/usr/bin/env bash\necho "${TEST_LDD:-glibc}"\n')
   await Bun.write(
     path.join(root, "tools", "curl"),

@@ -1,6 +1,5 @@
 import { APICallError, InvalidResponseDataError } from "@ai-sdk/provider"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { RequestExecutor } from "@opencode/ai/route"
 import { convertToOpenAIResponsesInput } from "@opencode/core/github-copilot/responses/convert-to-openai-responses-input"
 import { OpenAIResponsesLanguageModel } from "@opencode/core/github-copilot/responses/openai-responses-language-model"
 import { expect, test } from "bun:test"
@@ -69,10 +68,9 @@ test("preserves response.failed provider error details without a misleading miss
   })
   const error = errors[0].error
   if (!APICallError.isInstance(error)) throw new Error("Expected a provider API error")
-  expect(
-    RequestExecutor.httpFailure({ message: error.message, data: error.data, responseBody: error.responseBody }).reason
-      ._tag,
-  ).toBe("RateLimit")
+  expect(error.data).toMatchObject({
+    error: { code: "rate_limit_exceeded", message: "Specific quota message", type: "rate_limit_error" },
+  })
   expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "error" } })
 })
 

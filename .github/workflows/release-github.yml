@@ -49,8 +49,52 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  build:
+  build-web:
     needs: version
+    name: Build Rune Web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        working-directory: packages/desktop
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+
+      - name: Read wasm-bindgen version
+        id: bindgen
+        working-directory: packages/desktop
+        run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"
+
+      - name: Install wasm-bindgen-cli
+        working-directory: packages/desktop
+        env:
+          WASM_BINDGEN_VERSION: ${{ steps.bindgen.outputs.version }}
+        run: cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked --force
+
+      - name: Build Rune Web bundle
+        working-directory: packages/desktop
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
+          OPENCODE_WEB_FAST: "1"
+        run: scripts/web.ps1 -NoServe -Out "$env:RUNNER_TEMP/web"
+
+      - name: Upload Rune Web bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-web
+          path: ${{ runner.temp }}/web
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    needs: [version, build-web]
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -90,6 +134,12 @@ jobs:
       - name: Setup Bun and dependencies
         uses: ./.github/actions/setup-bun
 
+      - name: Download Rune Web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: build-web
+          path: ${{ runner.temp }}/web
+
       - name: Check repository
         if: matrix.platform == 'linux-x64'
         run: bun run check
@@ -103,6 +153,7 @@ jobs:
         working-directory: packages/cli
         env:
           TARGETS: ${{ matrix.targets }}
+          OPENCODE_WEB_DIR: ${{ runner.temp }}/web
         run: |
           mkdir -p release
           for target in $TARGETS; do
@@ -125,8 +176,127 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
+  build-desktop-macos:
     needs: [version, build]
+    name: Build Desktop (macos-arm64)
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      OPENCODE_VERSION: ${{ needs.version.outputs.version }}
+      OPENCODE_RUNE_VERSION: ${{ needs.version.outputs.version }}
+      OPENCODE_RUNE_BUILD_CHANNEL: stable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Download Apple Silicon CLI archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-darwin-arm64
+          path: ${{ runner.temp }}/cli
+
+      - name: Install Rust toolchain
+        working-directory: packages/desktop
+        run: rustup toolchain install
+
+      - name: Build and smoke-test unsigned macOS desktop app
+        working-directory: packages/desktop
+        env:
+          OPENCODE_RUNE_TARGET: aarch64-apple-darwin
+          OPENCODE_RUNE_PROFILE: release-thin
+          OPENCODE_RUNE_PGO_USE: "0"
+          OPENCODE_RUNE_BUNDLE_CLI: "0"
+        run: |
+          apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
+          mkdir -p "$RUNNER_TEMP/app" "$RUNNER_TEMP/unsigned"
+          apps/desktop/scripts/build-app.sh "$RUNNER_TEMP/app"
+          OPENCODE_RUNE_SMOKE_HEADLESS=1 apps/desktop/scripts/smoke-app.sh "$RUNNER_TEMP/app/OpenCode.app"
+          /usr/bin/ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/app/OpenCode.app" "$RUNNER_TEMP/unsigned/unsigned-desktop-macos-arm64.zip"
+
+      - name: Inject fork CLI, ad-hoc sign, and package DMG and ZIP
+        env:
+          OPENCODE_DRY_RUN: "true"
+          OPENCODE_CHANNEL: latest
+        run: |
+          mkdir -p "$RUNNER_TEMP/desktop"
+          desktop_macho_allowlist=$(printf '%s\n' \
+            'Contents/MacOS/OpenCode' \
+            'Contents/Resources/opencode-cli' \
+            'Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel' \
+            'Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt')
+          bash .github/release/sign-macos-bundle.sh \
+            --input "$RUNNER_TEMP/unsigned/unsigned-desktop-macos-arm64.zip" \
+            --bundle "OpenCode.app" \
+            --arch arm64 \
+            --bundle-id ai.opencode.desktop \
+            --executable OpenCode \
+            --version "$OPENCODE_VERSION" \
+            --entitlements .github/release/entitlements/desktop.plist \
+            --cli-entitlements .github/release/entitlements/desktop-cli.plist \
+            --macho-allowlist "$desktop_macho_allowlist" \
+            --inject-cli "$RUNNER_TEMP/cli/cli-darwin-arm64.tgz" \
+            --out "$RUNNER_TEMP/desktop/opencode-desktop-mac-arm64.zip" \
+            --dmg-out "$RUNNER_TEMP/desktop/opencode-desktop-mac-arm64.dmg"
+
+      - name: Verify packaged desktop app, bundled CLI, DMG, and generate metadata
+        run: |
+          verify_dir="$RUNNER_TEMP/verify-desktop"
+          mkdir -p "$verify_dir"
+          /usr/bin/ditto -x -k --norsrc "$RUNNER_TEMP/desktop/opencode-desktop-mac-arm64.zip" "$verify_dir"
+          codesign --verify --deep --strict --verbose=2 "$verify_dir/OpenCode.app"
+          bundled_ver=$("$verify_dir/OpenCode.app/Contents/Resources/opencode-cli" --version)
+          echo "Bundled CLI version: $bundled_ver"
+          [ "$bundled_ver" = "opencode v$OPENCODE_VERSION" ]
+          mount_dir=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$RUNNER_TEMP/desktop/opencode-desktop-mac-arm64.dmg" >/dev/null
+          trap 'hdiutil detach "$mount_dir" -quiet 2>/dev/null || true; rm -rf "$mount_dir"' EXIT
+          test -d "$mount_dir/OpenCode.app"
+          test -L "$mount_dir/Applications"
+          hdiutil detach "$mount_dir" -quiet
+          rm -rf "$mount_dir"
+          trap - EXIT
+
+          cd "$RUNNER_TEMP/desktop"
+          zip_sha512=$(openssl dgst -sha512 -binary opencode-desktop-mac-arm64.zip | openssl base64 -A)
+          zip_size=$(stat -f%z opencode-desktop-mac-arm64.zip)
+          release_date=$(date -u +"%Y-%m-%dT%H:%M:%S.000000Z")
+          jq -n \
+            --arg version "$OPENCODE_VERSION" \
+            --arg url "opencode-desktop-mac-arm64.zip" \
+            --arg sha512 "$zip_sha512" \
+            --argjson size "$zip_size" \
+            --arg releaseDate "$release_date" \
+            '{
+              version: $version,
+              files: [{ url: $url, sha512: $sha512, size: $size }],
+              path: $url,
+              sha512: $sha512,
+              releaseDate: $releaseDate
+            }' > latest-mac.yml
+          shasum -a 256 opencode-desktop-mac-arm64.dmg opencode-desktop-mac-arm64.zip latest-mac.yml > DESKTOP-SHA256SUMS
+          cat DESKTOP-SHA256SUMS
+          cat latest-mac.yml
+
+      - name: Upload macOS desktop release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-macos-arm64
+          path: |
+            ${{ runner.temp }}/desktop/opencode-desktop-mac-arm64.dmg
+            ${{ runner.temp }}/desktop/opencode-desktop-mac-arm64.zip
+            ${{ runner.temp }}/desktop/latest-mac.yml
+            ${{ runner.temp }}/desktop/DESKTOP-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [version, build, build-desktop-macos]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -146,27 +316,47 @@ jobs:
           branch=$(gh repo view "$GITHUB_REPOSITORY" --json defaultBranchRef --jq .defaultBranchRef.name)
           git merge-base --is-ancestor HEAD "origin/$branch"
 
-      - name: Download release archives
+      - name: Download CLI release archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           merge-multiple: true
           path: release
 
-      - name: Prepare installer, update metadata and checksums
+      - name: Prepare installer, update metadata and CLI checksums
         run: |
           cp install release/install
           printf '{"version":"%s"}\n' "$RELEASE_VERSION" > release/release.json
           cd release
           sha256sum *.tgz install release.json > SHA256SUMS
 
+      - name: Download macOS desktop release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: desktop-macos-arm64
+          path: release
+
+      - name: Verify all checksums before publishing
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS
+          sha256sum -c DESKTOP-SHA256SUMS
+
       - name: Publish complete release
         run: |
           tag="v$RELEASE_VERSION"
-          cat > notes.md <<'EOF'
-          Native OpenCode CLI executables with the embedded web UI.
+          cat > notes.md <<EOF
+          Native OpenCode CLI executables with the embedded Rune Web UI and Apple Silicon macOS desktop app (OpenCode $RELEASE_VERSION).
 
-          Install using the attached `install` script with `--repository OWNER/REPO`. Installed builds use `/update` or `opencode upgrade` to stay on this repository's releases. See `docs/github-releases.md` for platform support, verification and release instructions.
+          Install the CLI using the attached \`install\` script with \`--repository $GITHUB_REPOSITORY\`. Installed CLI builds use \`/update\` or \`opencode upgrade\` to stay on this repository's releases. See \`docs/github-releases.md\` for platform support, verification and release instructions.
+
+          ### macOS desktop — Apple Silicon
+
+          - [Download the DMG](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/opencode-desktop-mac-arm64.dmg)
+          - [Download the ZIP](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/opencode-desktop-mac-arm64.zip)
+          - Verify desktop downloads with \`DESKTOP-SHA256SUMS\`.
+
+          Quit OpenCode, open the DMG and drag OpenCode into Applications. The app bundles this release's fork CLI and Copilot WebSocket/HTTP fallback implementation. This is an ad-hoc-signed build without Developer ID signing or Apple notarization. macOS may require approval in System Settings -> Privacy & Security. Install desktop updates manually from this repository's releases.
           EOF
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft > draft.txt 2>/dev/null; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "OpenCode $RELEASE_VERSION" --notes-file notes.md
