@@ -1,6 +1,5 @@
 import { describe, expect } from "bun:test"
-import { ai, Message } from "@opencode/ai/effect"
-import { LLMClient, RequestExecutor, type HttpMiddleware } from "@opencode/ai/route"
+import { AI, ai, Message, type HttpMiddleware } from "@opencode/ai/effect"
 import { AISDK } from "@opencode/core/aisdk"
 import { Credential } from "@opencode/core/credential"
 import { CopilotModels } from "@opencode/core/github-copilot/models"
@@ -11,21 +10,14 @@ import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { GithubCopilotPlugin } from "@opencode/core/plugin/provider/github-copilot"
 import { Effect, Layer, Schema, Struct } from "effect"
-import { HttpClient, HttpClientRequest } from "effect/http"
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
 import { testEffect } from "../lib/effect"
 import { makeWebSocketServer } from "../lib/websocket-server"
 import { PluginTestLayer } from "../plugin/fixture"
 
 const it = testEffect(PluginTestLayer)
 const decodeBody = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))
-const client = LLMClient.layer.pipe(
-  Layer.provide(
-    Layer.succeed(
-      RequestExecutor.Service,
-      RequestExecutor.Service.of({ execute: () => Effect.die("Unexpected native HTTP request") }),
-    ),
-  ),
-)
+const client = AI.layer.pipe(Layer.provide(FetchHttpClient.layer))
 
 const response = (index: number) => [
   { type: "response.created", response: { id: `resp_${index}`, created_at: 1, model: "fixture" } },
@@ -143,9 +135,8 @@ describe("Copilot catalog to SDK WebSocket bridge", () => {
           }),
           { loadAISDK: (model) => aisdk.model(model) },
         )
-        const llm = yield* LLMClient.Service
         if (mode === "closed" || mode === "partial" || mode === "provider-error" || mode === "malformed") {
-          const error = yield* llm.generate(ai.request({ model, prompt: "First" })).pipe(Effect.flip)
+          const error = yield* ai.generate(ai.request({ model, prompt: "First" }), { retry: false }).pipe(Effect.flip)
           expect(error).toBeDefined()
           expect(httpHeaders).toHaveLength(0)
           expect(bodies).toHaveLength(1)
@@ -166,22 +157,22 @@ describe("Copilot catalog to SDK WebSocket bridge", () => {
           })
         }
         if (mode === "http-failed") {
-          const first = yield* llm.generate(ai.request({ model, prompt: "First" })).pipe(Effect.flip)
-          expect(first.status).toBe(429)
-          const second = yield* llm.generate(ai.request({ model, prompt: "Retry" }))
-          expect(second.text).toBe("Reply 2")
+          const first = yield* ai.generate(ai.request({ model, prompt: "First" }), { retry: false }).pipe(Effect.flip)
+          expect(first.reason.http?.status).toBe(429)
+          const second = yield* ai.generate(ai.request({ model, prompt: "Retry" }), { retry: false })
+          expect(Message.text(second.message)).toBe("Reply 2")
           expect(paths).toEqual(["/responses", "/responses"])
           expect(server.state.headers.filter((headers) => headers.upgrade === "websocket")).toHaveLength(1)
           return
         }
-        const first = yield* llm.generate(ai.request({ model, prompt: "First" }), { http: middleware })
-        const second = yield* llm.generate(
+        const first = yield* ai.generate(ai.request({ model, prompt: "First" }), { http: middleware, retry: false })
+        const second = yield* ai.generate(
           ai.request({ model, messages: [Message.user("First"), first.message, Message.user("Second")] }),
-          { http: middleware },
+          { http: middleware, retry: false },
         )
-        expect(first.text).toBe("Reply 1")
-        expect(second.text).toBe("Reply 2")
-        expect(model.route.providerMetadataKey).toBe("copilot")
+        expect(Message.text(first.message)).toBe("Reply 1")
+        expect(Message.text(second.message)).toBe("Reply 2")
+        expect(model.api.metadataKey).toBe("copilot")
         const handshakes = server.state.headers.filter((headers) => headers.upgrade === "websocket")
         if (mode === "websocket") {
           expect(handshakes).toHaveLength(2)

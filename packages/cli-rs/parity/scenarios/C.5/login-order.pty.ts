@@ -1,4 +1,4 @@
-// `auth login` picker order: MCP first, then Popular (matching desktop and TUI priority), then Services.
+// `auth login` picker order: Popular first (OpenCode first), then MCP, then Services.
 import { definePty } from "../../pty/run"
 import { integrationRoutes, sink } from "./fixture"
 import { escape, first, press } from "./keys"
@@ -24,6 +24,7 @@ export default definePty({
       provider("claude-agent", "Claude Agent"),
       provider("anthropic", "Anthropic"),
       provider("openai", "OpenAI"),
+      provider("google-ai-plan", "Google AI Ultra plan"),
       provider("linear", "Linear", { metadata: { source: "mcp" } }),
       provider("github", "GitHub", { metadata: { source: "mcp" } }),
       provider("opencode", "OpenCode Console"),

@@ -47,6 +47,20 @@ test("frames CRLF, blank lines, several messages per chunk and split UTF-8", asy
   }
 })
 
+test("salvages the id from a malformed reply with a large escaped string", async () => {
+  const payload = '{"jsonrpc":"2.0","result":"' + '\\"'.repeat(4_000_000) + '","id":7}x\n'
+  const output = await read([...chunks(encoder.encode(payload), 64 * 1024), after])
+
+  expect(output.messages).toEqual([
+    expect.objectContaining({
+      jsonrpc: "2.0",
+      id: 7,
+      error: expect.objectContaining({ code: -32700 }),
+    }),
+    { jsonrpc: "2.0", method: "after" },
+  ])
+})
+
 test("accepts a frame of exactly 16 MiB", async () => {
   // Frame sizes include the newline.
   const output = await read(chunks(frame(16 * MiB + 1), 64 * 1024))
@@ -150,6 +164,21 @@ testEffect(Layer.empty).effect("closes a process that finishes spawning after cl
   }),
 )
 
+testEffect(Layer.empty).effect("closes while the spawn never settles", () =>
+  Effect.gen(function* () {
+    const transport = yield* McpStdio.make({
+      server: "stuck",
+      command: "unused",
+      args: [],
+      cwd: import.meta.dir,
+      environment: {},
+    }).pipe(Effect.provide(spawnerLayer({ stdout: Stream.never, spawned: Effect.never })))
+    void transport.start()
+    yield* Effect.promise(() => transport.close())
+    expect(transport.pid).toBeNull()
+  }),
+)
+
 // A wrapper that exits on stdin EOF leaves a descendant that ignores SIGTERM and keeps the pipes.
 ;(process.platform === "win32"
   ? testEffect(hostEnvironmentLayer).effect.skip
@@ -212,6 +241,25 @@ function spawnerLayer(input: {
   spawned?: Effect.Effect<void>
 }) {
   const driver = Environment.makeMemoryDriver()
+  const spawner = ChildProcessSpawner.make(() =>
+    (input.spawned ?? Effect.void).pipe(
+      Effect.as(
+        makeHandle({
+          pid: ProcessId(1),
+          exitCode: input.exitCode ?? Effect.succeed(ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: (options) => (input.kill ? Effect.asVoid(input.kill(options?.killSignal ?? "SIGTERM")) : Effect.void),
+          stdin: Sink.drain,
+          stdout: input.stdout,
+          stderr: input.stderr ?? Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+          unref: Effect.succeed(Effect.void),
+        }),
+      ),
+    ),
+  )
   return Layer.succeed(
     Environment.Service,
     Environment.Service.of({
@@ -220,26 +268,8 @@ function spawnerLayer(input: {
       available: true,
       path,
       files: Environment.makeFiles(driver),
-      spawner: ChildProcessSpawner.make(() =>
-        (input.spawned ?? Effect.void).pipe(
-          Effect.as(
-            makeHandle({
-              pid: ProcessId(1),
-              exitCode: input.exitCode ?? Effect.succeed(ExitCode(0)),
-              isRunning: Effect.succeed(false),
-              kill: (options) =>
-                input.kill ? Effect.asVoid(input.kill(options?.killSignal ?? "SIGTERM")) : Effect.void,
-              stdin: Sink.drain,
-              stdout: input.stdout,
-              stderr: input.stderr ?? Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-              unref: Effect.succeed(Effect.void),
-            }),
-          ),
-        ),
-      ),
+      spawner,
+      spawnToFile: Environment.execSpawnToFile(spawner, path),
     }),
   )
 }

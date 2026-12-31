@@ -72,11 +72,11 @@ jobs:
             test/model-resolver.test.ts test/session-model-request.test.ts \
             test/session-model-request-hooks.test.ts
 
-      - name: Build native macOS executable and web UI
+      - name: Build native macOS executable
         working-directory: packages/cli
         env:
           OPENCODE_TARGET: ${{ matrix.target }}
-        run: bun run build --skip-install
+        run: bun run build --skip-install --skip-web-ui
 
       - name: Smoke test and package executable
         working-directory: packages/cli/dist

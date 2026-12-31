@@ -1,9 +1,8 @@
 import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import { ai } from "../../src/effect.js"
-import { LLMClient } from "../../src/route.js"
 import { compileRequest } from "../../src/route/client.js"
-import { AmazonBedrock } from "../../src/providers.js"
+import { AmazonBedrock } from "../../src/providers/amazon-bedrock.js"
 import { it } from "../lib/effect.js"
 import { dynamicResponse } from "../lib/http.js"
 
@@ -37,9 +36,13 @@ describe("Bedrock Converse options", () => {
       expect(yield* fields(bedrock("openai.gpt-oss-120b-1:0", { effort: "low" }))).toEqual({ reasoning_effort: "low" })
       expect(yield* fields(bedrock("openai.gpt-5.6", { effort: "low" }))).toEqual({ reasoning: { effort: "low" } })
       expect(yield* fields(bedrock("us.xai.grok-4.6", { effort: "low" }))).toEqual({ reasoning: { effort: "low" } })
+      expect(yield* fields(bedrock("us.amazon.ergo-1.0", { effort: "low" }))).toEqual({ reasoning: { effort: "low" } })
       expect(yield* fields(bedrock("us.amazon.nova-2-lite-v1:0", { effort: "medium" }))).toEqual({
         reasoningConfig: { type: "enabled", maxReasoningEffort: "medium" },
       })
+      for (const id of ["us.moonshotai.kimi-k3.1", "us.zai.glm-5.3", "deepseek.v3.2", "qwen.qwen3-32b-v1:0"]) {
+        expect(yield* fields(bedrock(id, { effort: "high" }))).toEqual({ reasoning_effort: "high" })
+      }
     }),
   )
 
@@ -120,25 +123,30 @@ describe("Bedrock Converse options", () => {
   it.effect("lets http.body override typed options field by field", () =>
     Effect.gen(function* () {
       const sent: string[] = []
-      yield* LLMClient.generate(
-        request(
-          bedrock("us.anthropic.claude-sonnet-4-6", {
-            effort: "low",
-            serviceTier: "priority",
-            body: { additionalModelRequestFields: { output_config: { effort: "max" } }, serviceTier: { type: "flex" } },
-          }),
-        ),
-      ).pipe(
-        Effect.provide(
-          dynamicResponse((input) =>
-            Effect.sync(() => {
-              sent.push(input.text)
-              return input.respond("{}", { status: 400 })
+      yield* ai
+        .generate(
+          request(
+            bedrock("us.anthropic.claude-sonnet-4-6", {
+              effort: "low",
+              serviceTier: "priority",
+              body: {
+                additionalModelRequestFields: { output_config: { effort: "max" } },
+                serviceTier: { type: "flex" },
+              },
             }),
           ),
-        ),
-        Effect.ignore,
-      )
+        )
+        .pipe(
+          Effect.provide(
+            dynamicResponse((input) =>
+              Effect.sync(() => {
+                sent.push(input.text)
+                return input.respond("{}", { status: 400 })
+              }),
+            ),
+          ),
+          Effect.ignore,
+        )
 
       expect(JSON.parse(sent[0]!)).toMatchObject({
         additionalModelRequestFields: { thinking: { type: "adaptive" }, output_config: { effort: "max" } },

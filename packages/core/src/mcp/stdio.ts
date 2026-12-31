@@ -1,11 +1,19 @@
 export * as McpStdio from "./stdio.js"
 
-import { deserializeMessage, serializeMessage, type JSONRPCMessage, type Transport } from "@modelcontextprotocol/client"
+import {
+  deserializeMessage,
+  isJSONRPCResponse,
+  ProtocolErrorCode,
+  serializeMessage,
+  type JSONRPCMessage,
+  type Transport,
+} from "@modelcontextprotocol/client"
 import { Cause, Duration, Effect, Fiber, Option, Queue, Result, Scope, Stream } from "effect"
 import { ChildProcess } from "effect/process"
 import type { ChildProcessHandle } from "effect/process/ChildProcessSpawner"
 import { Environment } from "../environment/index.js"
 import { FileAccess } from "../file-access.js"
+import { toError } from "./errors.js"
 
 /** Mirrors StdioClientTransport: wait this long for a graceful exit after stdin closes. */
 const CLOSE_GRACE = Duration.seconds(2)
@@ -60,7 +68,6 @@ export const make = Effect.fnUntraced(function* (options: Options) {
   // stream it is run with, and stdin must stay open across the whole session.
   const outgoing = yield* Queue.bounded<string, Cause.Done>(OUTGOING_CAPACITY)
   const state: { phase: "ready" | "starting" | "open" | "closed"; handle?: ChildProcessHandle } = { phase: "ready" }
-  let startup: Promise<void> | undefined
   let closing: Promise<void> | undefined
   // Bytes of the unterminated line, kept as chunk views and joined once its newline arrives.
   let pending: Array<Uint8Array> = []
@@ -81,7 +88,8 @@ export const make = Effect.fnUntraced(function* (options: Options) {
         pending = []
         pendingBytes = 0
         Queue.endUnsafe(outgoing)
-        if (startup) yield* Effect.promise(() => startup!.catch(() => undefined))
+        // A spawn still in flight is not awaited, since a stuck spawner would hang close forever; start
+        // stops the process itself if the spawn finishes after this.
         const handle = state.handle
         if (!handle) return
         state.handle = undefined
@@ -100,7 +108,7 @@ export const make = Effect.fnUntraced(function* (options: Options) {
     start: () => {
       if (state.phase !== "ready") return Promise.reject(new Error("Stdio transport already started"))
       state.phase = "starting"
-      startup = runPromise(
+      return runPromise(
         Effect.gen(function* () {
           const handle = yield* environment.spawner.spawn(
             ChildProcess.make(options.command, [...options.args], {
@@ -122,7 +130,6 @@ export const make = Effect.fnUntraced(function* (options: Options) {
           yield* startOutput(handle)
         }).pipe(Scope.provide(scope)),
       )
-      return startup
     },
     send: (message: JSONRPCMessage) =>
       state.phase !== "open"
@@ -162,8 +169,12 @@ export const make = Effect.fnUntraced(function* (options: Options) {
       try: () => deserializeMessage(text),
       catch: (cause) => new Error(`Invalid MCP stdio message from ${options.server}: ${cause}`, { cause }),
     })
-    if (Result.isFailure(message)) return transport.onerror?.(message.failure)
-    transport.onmessage?.(message.success)
+    if (Result.isSuccess(message)) return transport.onmessage?.(message.success)
+    transport.onerror?.(message.failure)
+    if (state.phase === "closed") return
+    // The server has answered, so a request this line replies to must settle now instead of timing out.
+    const reply = salvageReply(text, message.failure.cause)
+    if (reply) transport.onmessage?.(reply)
   }
 
   // Closing fails every pending request at once rather than leaving the one this line answered waiting.
@@ -195,7 +206,7 @@ export const make = Effect.fnUntraced(function* (options: Options) {
           Effect.tapCause((cause) =>
             Effect.sync(() => {
               const error = Cause.squash(cause)
-              transport.onerror?.(error instanceof Error ? error : new Error(String(error)))
+              transport.onerror?.(toError(error))
             }),
           ),
           Effect.ignore,
@@ -227,3 +238,117 @@ export const make = Effect.fnUntraced(function* (options: Options) {
 
   return transport
 })
+
+const isSpace = (char: string) => char === " " || char === "\t" || char === "\n" || char === "\r"
+const isDelimiter = (char: string) =>
+  isSpace(char) ||
+  char === '"' ||
+  char === "{" ||
+  char === "}" ||
+  char === "[" ||
+  char === "]" ||
+  char === ":" ||
+  char === ","
+
+/**
+ * The reply carried by a line that isn't a valid message: the reply itself when other output precedes it, or an error
+ * for the request a malformed reply answers. The client logs and drops replies to requests that are not pending.
+ */
+function salvageReply(text: string, cause: unknown): JSONRPCMessage | undefined {
+  const first = text.search(/\S/)
+  const pattern = /\{\s*"/g
+  for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+    const start = match.index
+    const rest = text.slice(start)
+    if (start > 0) {
+      // Only a complete reply counts here when stray output precedes it: this may be a log line quoting a message,
+      // with the real reply still to come on the same line.
+      const message = Result.try(() => deserializeMessage(rest))
+      if (Result.isSuccess(message) && isJSONRPCResponse(message.success)) return message.success
+      if (start !== first) continue
+      // Whitespace before the reply is just a prefix; a malformed reply still answers a request.
+    }
+    const id = replyID(rest)
+    if (id === undefined) continue
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code: ProtocolErrorCode.ParseError,
+        message: `MCP server sent an invalid reply${cause instanceof SyntaxError ? `: ${cause.message}` : ""}`,
+      },
+    }
+  }
+}
+
+/** Reads the top-level `id` of a malformed JSON-RPC reply; undefined for requests, notifications and other JSON. */
+function replyID(text: string) {
+  let index = 0
+  while (index < text.length && isSpace(text[index]!)) index++
+  if (text[index] !== "{") return
+  const keys = new Set<string>()
+  let jsonrpc = ""
+  let id: string | number | undefined
+  let seenID = false
+  let depth = 0
+  let key = ""
+  let previous = ""
+  while (index < text.length) {
+    const char = text[index]!
+    if (isSpace(char)) {
+      index++
+      continue
+    }
+    let end = index + 1
+    if (char === '"') {
+      while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1
+      // An unterminated string: the line was cut short.
+      if (end >= text.length) break
+      end++
+    } else if (char !== "{" && char !== "[" && char !== "}" && char !== "]" && char !== ":" && char !== ",") {
+      while (end < text.length && !isDelimiter(text[end]!)) end++
+    }
+    const token = text.slice(index, end)
+    index = end
+
+    if (token === "{" || token === "[") {
+      depth++
+      previous = token
+      continue
+    }
+    if (token === "}" || token === "]") {
+      depth--
+      if (depth <= 0) break
+      previous = token
+      continue
+    }
+    if (depth !== 1) {
+      previous = token
+      continue
+    }
+    if (token === ":") {
+      key = previous
+      keys.add(key)
+    } else if (previous === ":" && key === '"id"' && !seenID) {
+      seenID = true
+      let after = index
+      while (after < text.length && isSpace(text[after]!)) after++
+      const terminated = token.startsWith('"') || text[after] === "," || text[after] === "}"
+      const value = Result.try(() => JSON.parse(token))
+      if (
+        terminated &&
+        Result.isSuccess(value) &&
+        (typeof value.success === "string"
+          ? value.success.trim() !== ""
+          : typeof value.success === "number" && Number.isSafeInteger(value.success))
+      )
+        id = value.success
+    } else if (previous === ":" && key === '"jsonrpc"') {
+      jsonrpc = token
+    }
+    previous = token
+  }
+  if (!keys.has('"jsonrpc"') || jsonrpc !== '"2.0"' || keys.has('"method"')) return
+  if (!keys.has('"result"') && !keys.has('"error"')) return
+  return id
+}
